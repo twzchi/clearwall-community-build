@@ -1,0 +1,141 @@
+name: Build ClearWall Community
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      UPSTREAM_COMMIT: 1d295e7bbaca790a8dfec142bebc46253df7a28f
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: recipe
+
+      - name: Checkout pinned upstream source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: pylorak/TinyWall
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          path: work
+
+      - name: Apply fixes and unpack regression tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location "$env:GITHUB_WORKSPACE/work"
+          git apply --check ../recipe/fix/fixes.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch validation failed' }
+          git apply ../recipe/fix/fixes.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+          $b64 = Get-Content ../recipe/fix/tests.zip.b64 -Raw
+          [IO.File]::WriteAllBytes("$env:GITHUB_WORKSPACE/tests.zip", [Convert]::FromBase64String($b64))
+          Expand-Archive "$env:GITHUB_WORKSPACE/tests.zip" -DestinationPath "$env:GITHUB_WORKSPACE/tests"
+          Copy-Item "$env:GITHUB_WORKSPACE/tests/TinyWall.RegressionTests" -Destination "$env:GITHUB_WORKSPACE/work/" -Recurse -Force
+          New-Item -ItemType Directory -Path "$env:GITHUB_WORKSPACE/artifacts" -Force | Out-Null
+          git diff --check
+          git status --short
+
+      - name: Build regression tests
+        run: dotnet build work/TinyWall.RegressionTests/TinyWall.RegressionTests.csproj -c Release
+
+      - name: Run regression tests
+        shell: pwsh
+        run: |
+          dotnet work/TinyWall.RegressionTests/bin/Release/net8.0/TinyWall.RegressionTests.dll | Tee-Object -FilePath "$env:GITHUB_WORKSPACE/artifacts/regression-tests.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Regression tests failed with exit code $LASTEXITCODE" }
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Restore application packages
+        run: dotnet restore work/TinyWall/TinyWall.csproj
+
+      - name: Build Release application
+        run: msbuild work/TinyWall/TinyWall.csproj /m /p:Configuration=Release /p:RestorePackages=false
+
+      - name: Verify managed build output
+        shell: pwsh
+        run: |
+          $exe = Get-Item "$env:GITHUB_WORKSPACE/work/TinyWall/bin/Release/TinyWall.exe"
+          $exe.VersionInfo | Format-List ProductName,ProductVersion,FileVersion,OriginalFilename
+          Get-ChildItem $exe.Directory | Select-Object Name,Length
+
+      - name: Install WiX 3
+        run: choco install wixtoolset -y --no-progress
+
+      - name: Stage MSI payload and generate application database
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:GITHUB_WORKSPACE/work"
+          $src = "$root/TinyWall/bin/Release"
+          $dst = "$root/MsiSetup/Sources/ProgramFiles/TinyWall"
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Copy-Item "$src/TinyWall.exe" "$dst/" -Force
+          Copy-Item "$src/TinyWall.exe.config" "$dst/" -Force
+          Get-ChildItem "$src/*.dll" | Copy-Item -Destination "$dst/" -Force
+          Get-ChildItem $src -Directory | ForEach-Object {
+            $lang = $_.Name
+            $satellite = "$src/$lang/TinyWall.resources.dll"
+            if (Test-Path $satellite) {
+              New-Item -ItemType Directory -Path "$dst/$lang" -Force | Out-Null
+              Copy-Item $satellite "$dst/$lang/" -Force
+            }
+          }
+          $appdata = "$root/MsiSetup/Sources/CommonAppData/TinyWall"
+          New-Item -ItemType Directory -Path $appdata -Force | Out-Null
+          Copy-Item "$root/MsiSetup/License.rtf" "$dst/" -Force
+          Copy-Item "$root/TinyWall/Resources/img/TinyWall.ico" "$dst/" -Force
+          Copy-Item "$root/TinyWall/doc" "$dst/doc" -Recurse -Force
+          Copy-Item "$root/TinyWall/Resources/hosts" "$appdata/hosts.custom" -Force
+          $proc = Start-Process -FilePath "$src/TinyWall.exe" -NoNewWindow -Wait -PassThru -ArgumentList @(
+            'database-creator', '/source-folder', "$root/TinyWall/Database", '/output-folder', $appdata
+          )
+          if ($proc.ExitCode -ne 0) { throw "database-creator failed with exit code $($proc.ExitCode)" }
+          if (!(Test-Path "$appdata/profiles.json")) { throw 'profiles.json was not generated' }
+
+      - name: Build MSI
+        run: msbuild work/MsiSetup/MsiSetup.wixproj /m /p:Configuration=Release /p:Platform=x86
+
+      - name: Package release files and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:GITHUB_WORKSPACE/work"
+          $dist = "$env:GITHUB_WORKSPACE/artifacts"
+          Compress-Archive -Path "$root/TinyWall/bin/Release/*" -DestinationPath "$dist/ClearWall-3.6.1-community-program.zip" -CompressionLevel Optimal
+          $msi = "$root/MsiSetup/bin/Release/TinyWall_x86.msi"
+          if (!(Test-Path $msi)) { throw "Expected MSI not found: $msi" }
+          Copy-Item $msi "$dist/ClearWall-3.6.1-community-x86.msi" -Force
+          Copy-Item "$root/LICENSE.txt" "$dist/LICENSE.txt" -Force
+          $hashLines = Get-ChildItem $dist -File | Where-Object { $_.Extension -in '.zip', '.msi' } | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          $hashLines | Set-Content "$dist/SHA256SUMS.txt" -Encoding utf8
+          Get-ChildItem $dist | Select-Object Name,Length
+          Get-Content "$dist/SHA256SUMS.txt"
+
+      - name: Upload CI artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
+        with:
+          name: ClearWall-3.6.1-community-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = 'community-3.6.1-build-${{ github.run_number }}'
+          $assets = Get-ChildItem "$env:GITHUB_WORKSPACE/artifacts" -File | ForEach-Object { $_.FullName }
+          gh release create $tag $assets --repo $env:GITHUB_REPOSITORY --title "ClearWall Community 3.6.1 - Build ${{ github.run_number }}" --notes "Unofficial, unsigned community build of TinyWall 3.6.1 with targeted fixes. Includes 8 passing regression tests. Built from pinned upstream commit ${{ env.UPSTREAM_COMMIT }}. Not an official TinyWall release; test before production use."
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release creation failed' }
