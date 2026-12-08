@@ -1,0 +1,200 @@
+--- a/TinyWall/FirewallException.cs
++++ b/TinyWall/FirewallException.cs
+@@ -61,7 +61,7 @@
+ 
+         public override string ToString()
+         {
+-            return Subject.ToString();
++            return Subject.ToString() ?? string.Empty;
+         }
+ 
+         public JsonTypeInfo<FirewallExceptionV3> GetJsonTypeInfo()
+--- a/TinyWall/ServerConfiguration.cs
++++ b/TinyWall/ServerConfiguration.cs
+@@ -89,6 +89,14 @@
+                 if (olderEx.Policy.MergeRulesTo(ref targetPolicy))
+                 {
+                     newerEx.Policy = targetPolicy;
++
++                    // Merging policies must not discard unrelated custom settings from the
++                    // existing rule. In particular, auto-learn creates fresh database rules
++                    // without these settings and would otherwise silently disable them.
++                    // Explicit edits take the same-ID branch above and still replace everything.
++                    newerEx.WildcardPattern ??= olderEx.WildcardPattern;
++                    newerEx.ChildProcessesInherit |= olderEx.ChildProcessesInherit;
++
+                     newerEx.RegenerateId();
+                     removeOlder = true;
+                 }
+--- a/TinyWall/TinyWallService.cs
++++ b/TinyWall/TinyWallService.cs
+@@ -1878,15 +1878,25 @@
+             createdExceptions = new List<FirewallExceptionV3> { concreteException };
+             ActiveConfig.Service.ActiveProfile.AddExceptions(createdExceptions);
+ 
+-            // Remove the old exception if its app cannot be found anymore.
+-            // The app likely received an update.
+-            string originalFilePath = (bestMatch.Subject as ExecutableSubject)!.ExecutablePath;
+-            if (!File.Exists(originalFilePath))
++            // Remove all stale concrete rules from the same wildcard template if their
++            // executables cannot be found anymore. Cleaning only bestMatch leaves n-2 and
++            // older versions behind after a series of application updates.
++            var staleExceptions = WildcardRuleCleanup.FindStaleExceptions(
++                possibleTemplates,
++                bestMatch.WildcardPattern!,
++                executablePath,
++                File.Exists);
++
++            if (staleExceptions.Count > 0)
+             {
+-                ActiveConfig.Service.ActiveProfile.AppExceptions.Remove(bestMatch);
++                foreach (var stale in staleExceptions)
++                    ActiveConfig.Service.ActiveProfile.AppExceptions.Remove(stale);
++
+                 lock (WildcardGuard)
+                 {
+-                    possibleTemplates.Remove(bestMatch);
++                    foreach (var stale in staleExceptions)
++                        possibleTemplates.Remove(stale);
++
+                     if (possibleTemplates.Count == 0)
+                         WildcardTemplates.Remove(exeFileName);
+                 }
+--- a/TinyWall/UpdateChecker.cs
++++ b/TinyWall/UpdateChecker.cs
+@@ -175,9 +175,10 @@
+                         // Checking against expected hash in update descriptor is useless for security.
+                         // If an attacker can control the executable download, then he can also control
+                         // the descriptor download, hence the hash in the descriptor is not trustworthy.
+-                        // We increase security instead by performing an authenticode check.
+-                        var signatureCheck = WinTrust.VerifyFileAuthenticode(tmpFilePath);
+-                        if (signatureCheck == WinTrust.VerifyResult.SIGNATURE_VALID)
++                        // We increase security instead by performing an Authenticode and publisher check.
++                        // A valid Authenticode signature alone is insufficient: it could belong to
++                        // any publisher. Require both a valid signature and TinyWall's publisher.
++                        if (UpdaterSignaturePolicy.IsValidInstaller(tmpFilePath))
+                             Utils.StartProcessAndForget(tmpFilePath, string.Empty, false, false);
+                         else
+                             Utils.ShowMessageBox(Resources.Messages.UpdateInstallError, Resources.Messages.TinyWall, TaskDialogCommonButtons.Ok, TaskDialogIcon.Error);
+--- a/TinyWall/UpdaterSignaturePolicy.cs
++++ b/TinyWall/UpdaterSignaturePolicy.cs
+@@ -0,0 +1,39 @@
++using pylorak.Windows;
++using System;
++using System.Security.Cryptography;
++using System.Security.Cryptography.X509Certificates;
++
++namespace pylorak.TinyWall
++{
++    internal static class UpdaterSignaturePolicy
++    {
++        // Verified against the Authenticode signer certificate in the official TinyWall 3.6.1 MSI.
++        // Match the validated publisher identity, not merely any trusted code-signing certificate.
++        private const string EXPECTED_PUBLISHER = "Open Source Developer Károly Dávid Pados";
++
++        internal static bool HasExpectedPublisher(X509Certificate2 certificate)
++        {
++            if (certificate is null)
++                throw new ArgumentNullException(nameof(certificate));
++
++            string publisher = certificate.GetNameInfo(X509NameType.SimpleName, false);
++            return string.Equals(publisher, EXPECTED_PUBLISHER, StringComparison.Ordinal);
++        }
++
++        internal static bool IsValidInstaller(string filePath)
++        {
++            if (WinTrust.VerifyFileAuthenticode(filePath) != WinTrust.VerifyResult.SIGNATURE_VALID)
++                return false;
++
++            try
++            {
++                using var certificate = new X509Certificate2(X509Certificate.CreateFromSignedFile(filePath));
++                return HasExpectedPublisher(certificate);
++            }
++            catch (CryptographicException)
++            {
++                return false;
++            }
++        }
++    }
++}
+--- a/TinyWall/WildcardRuleCleanup.cs
++++ b/TinyWall/WildcardRuleCleanup.cs
+@@ -0,0 +1,47 @@
++using System;
++using System.Collections.Generic;
++
++namespace pylorak.TinyWall
++{
++    internal static class WildcardRuleCleanup
++    {
++        /// <summary>
++        /// Finds every stale concrete rule generated from the selected wildcard template,
++        /// not just the single most recently matched template. Existing files and the newly
++        /// discovered executable are always retained.
++        /// </summary>
++        internal static List<FirewallExceptionV3> FindStaleExceptions(
++            IEnumerable<FirewallExceptionV3> candidates,
++            string wildcardPattern,
++            string newExecutablePath,
++            Func<string, bool> fileExists)
++        {
++            if (candidates is null)
++                throw new ArgumentNullException(nameof(candidates));
++            if (wildcardPattern is null)
++                throw new ArgumentNullException(nameof(wildcardPattern));
++            if (newExecutablePath is null)
++                throw new ArgumentNullException(nameof(newExecutablePath));
++            if (fileExists is null)
++                throw new ArgumentNullException(nameof(fileExists));
++
++            var stale = new List<FirewallExceptionV3>();
++            foreach (var candidate in candidates)
++            {
++                if (candidate.Subject is not ExecutableSubject executable)
++                    continue;
++
++                if (!string.Equals(candidate.WildcardPattern, wildcardPattern, StringComparison.OrdinalIgnoreCase))
++                    continue;
++
++                if (string.Equals(executable.ExecutablePath, newExecutablePath, StringComparison.OrdinalIgnoreCase))
++                    continue;
++
++                if (!fileExists(executable.ExecutablePath))
++                    stale.Add(candidate);
++            }
++
++            return stale;
++        }
++    }
++}
+--- a/pylorak.Utilities/CircularBuffer.cs
++++ b/pylorak.Utilities/CircularBuffer.cs
+@@ -15,6 +15,9 @@
+ 
+         public CircularBuffer(int capacity)
+         {
++            if (capacity <= 0)
++                throw new ArgumentOutOfRangeException(nameof(capacity), "Capacity must be positive.");
++
+             _array = new T[capacity];
+         }
+ 
+@@ -131,7 +134,7 @@
+         {
+             get
+             {
+-                if (i >= _size)
++                if ((i < 0) || (i >= _size))
+                     throw new IndexOutOfRangeException();
+ 
+                 return _array[(_head + i) % _array.Length];
+@@ -139,7 +142,7 @@
+ 
+             set
+             {
+-                if (i >= _size)
++                if ((i < 0) || (i >= _size))
+                     throw new IndexOutOfRangeException();
+ 
+                 _array[(_head + i) % _array.Length] = value;
